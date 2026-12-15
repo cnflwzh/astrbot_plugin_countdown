@@ -5,10 +5,16 @@
     "hint": "用于计算日期和每日播报，例如 Asia/Shanghai",
     "default": "Asia/Shanghai"
   },
+  "qq_official_push": {
+    "description": "QQ 官方主动推送",
+    "type": "bool",
+    "hint": "影响每日汇总、提前和到点提醒。确认机器人有主动发送能力后再开启。平台静默跳过发送时，插件可能仍会记录为已送达并清理任务。",
+    "default": false
+  },
   "broadcast_time": {
     "description": "默认定时播报时间",
     "type": "string",
-    "hint": "24 小时制 HH:MM。各群可用 /倒计时 时间 21:30 单独覆盖",
+    "hint": "24 小时制 HH:MM。各会话可用 /倒计时 时间 21:30 单独覆盖",
     "default": "09:00"
   },
   "header_template": {
@@ -80,14 +86,14 @@
   "manage_permission": {
     "description": "谁可以添加 / 删除 / 修改任务",
     "type": "string",
-    "hint": "astrbot_admin=仅仪表盘管理员；plugin_admin=下方额外管理员（仪表盘管理员始终可操作）；group_admin=QQ 群主/管理员；all=所有人",
+    "hint": "astrbot_admin=仅仪表盘管理员；plugin_admin=下方额外管理员（仪表盘管理员始终可操作）；group_admin=OneBot QQ 群主/管理员；all=所有人",
     "options": ["astrbot_admin", "plugin_admin", "group_admin", "all"],
     "default": "astrbot_admin"
   },
   "plugin_admin_ids": {
-    "description": "插件额外管理员 QQ 号",
+    "description": "插件额外管理员 ID",
     "type": "list",
-    "hint": "当权限模式为 plugin_admin 时生效。请填写用户 ID，可在群里发送 /sid 查看 UID。仪表盘管理员始终拥有管理权限。",
+    "hint": "当权限模式为 plugin_admin 时生效。填写 平台实例ID:用户ID，例如 tg-main:12345。单独的用户 ID 仅用于 OneBot。仪表盘管理员始终拥有管理权限。",
     "default": []
   },
   "allow_query_all": {
@@ -115,14 +121,14 @@
     "default": 10
   },
   "max_tasks_per_group": {
-    "description": "每个群最多任务数",
+    "description": "每个会话最多任务数",
     "type": "int",
     "default": 30
   },
   "at_all_on_zero": {
     "description": "倒计时到 0 天时 @全体成员",
     "type": "bool",
-    "hint": "需要机器人具备群管理权限，且可能触发平台风控，默认关闭",
+    "hint": "仅 OneBot 生效，需要机器人具备群管理权限，且可能触发平台风控，默认关闭",
     "default": false
   }
 }

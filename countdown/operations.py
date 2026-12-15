@@ -15,7 +15,7 @@ def _validate_name(session: SessionState, name: str, *, exclude_id: str | None =
     if len(name) > 50:
         raise ParseError("名称过长，最多 50 个字符。")
     if name_exists(session, name, exclude_id=exclude_id):
-        raise ParseError(f"本群已存在同名任务「{name}」。")
+        raise ParseError(f"当前会话已存在同名任务「{name}」。")
 
 
 def _validate_template(template: str) -> None:
@@ -51,7 +51,7 @@ def create_task(
     _validate_template(template)
     _validate_date(parsed_date, mode, now)
     if len(session.tasks) >= limit:
-        raise ParseError(f"本群任务数已达上限（{limit}）。")
+        raise ParseError(f"当前会话任务数已达上限（{limit}）。")
     task = Task(
         id=str(session.next_seq),
         name=name,

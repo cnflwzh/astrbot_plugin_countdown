@@ -54,14 +54,17 @@ def read_metadata() -> dict[str, str]:
 def should_skip(path: Path, *, include_tests: bool) -> bool:
     relative = path.relative_to(ROOT)
     parts = relative.parts
-    if any(part in SKIP_DIR_NAMES for part in parts):
+    if any(part in SKIP_DIR_NAMES or part.startswith("_tmp_") for part in parts):
         return True
     if not include_tests and parts and parts[0] == "tests":
         return True
     if path.name in SKIP_FILE_NAMES:
         return True
     posix = relative.as_posix()
-    return any(fnmatch.fnmatch(path.name, pattern) or fnmatch.fnmatch(posix, pattern) for pattern in SKIP_GLOBS)
+    return any(
+        fnmatch.fnmatch(path.name, pattern) or fnmatch.fnmatch(posix, pattern)
+        for pattern in SKIP_GLOBS
+    )
 
 
 def collect_files(*, include_tests: bool) -> list[Path]:
@@ -88,7 +91,9 @@ def build_zip(destination: Path, files: list[Path], folder_name: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="打包 AstrBot 插件 zip，可直接在 WebUI 从文件安装")
     parser.add_argument("--include-tests", action="store_true", help="把 tests/ 一并打进包")
-    parser.add_argument("-o", "--output", type=Path, help="输出 zip 路径，默认 dist/<name>-<version>.zip")
+    parser.add_argument(
+        "-o", "--output", type=Path, help="输出 zip 路径，默认 dist/<name>-<version>.zip"
+    )
     args = parser.parse_args()
 
     meta = read_metadata()

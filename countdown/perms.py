@@ -4,7 +4,7 @@ import inspect
 from collections.abc import Iterable
 from typing import Any
 
-from .session import is_group_message
+from .session import is_group_message, platform_id, platform_name
 
 
 def _as_id_set(values: Iterable[Any]) -> set[str]:
@@ -42,7 +42,7 @@ def is_astrbot_admin(event: Any, context: Any | None = None) -> bool:
             pass
     if getattr(event, "role", "") == "admin":
         return True
-    if context is None:
+    if context is None or platform_name(event) not in ("", "aiocqhttp"):
         return False
     try:
         getter = context.get_config
@@ -92,9 +92,15 @@ def can_manage(
         return True
     uid = sender_id(event)
     if normalized == "plugin_admin":
-        return uid in _as_id_set(plugin_admin_ids)
+        ids = _as_id_set(plugin_admin_ids)
+        if not uid:
+            return False
+        pid = platform_id(event)
+        if pid and f"{pid}:{uid}" in ids:
+            return True
+        return platform_name(event) in ("", "aiocqhttp") and ":" not in uid and uid in ids
     if normalized == "group_admin":
-        return is_qq_group_admin(event)
+        return platform_name(event) in ("", "aiocqhttp") and is_qq_group_admin(event)
     return False
 
 

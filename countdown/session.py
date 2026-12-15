@@ -15,7 +15,7 @@ def _call(obj: Any, name: str, default: str = "") -> str:
 
 
 def platform_id(event: Any) -> str:
-    return _call(event, "get_platform_id") or _call(event, "get_platform_name") or "aiocqhttp"
+    return _call(event, "get_platform_id")
 
 
 def platform_name(event: Any) -> str:
@@ -41,10 +41,18 @@ def is_group_message(event: Any) -> bool:
 def session_key(event: Any) -> str:
     gid = group_id(event)
     pid = platform_id(event)
+    # Only an instance ID can distinguish multiple bots of the same type.
+    if not pid.strip() or ":" in pid:
+        return ""
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
     if gid:
+        if not gid.strip() or (umo and not umo.startswith(f"{pid}:GroupMessage:")):
+            return ""
         return f"{pid}:GroupMessage:{gid}"
-    umo = getattr(event, "unified_msg_origin", "") or ""
-    return str(umo)
+    prefix = f"{pid}:FriendMessage:"
+    if umo.startswith(prefix) and umo[len(prefix) :].strip():
+        return umo
+    return ""
 
 
 def session_umo(event: Any) -> str:

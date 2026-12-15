@@ -169,3 +169,35 @@ def test_missing_session_identity_does_not_create_shared_empty_session(tmp_path)
     with pytest.raises(ValueError, match="identity"):
         store.ensure_session("", umo="", platform_id="qq", group_id="", is_group=False)
     assert store.iter_sessions() == []
+
+
+def test_persist_adapter_and_preserve_previous_generation(tmp_path):
+    path = tmp_path / "data.json"
+    store = JsonStore(path)
+    key = "tg:FriendMessage:42"
+    session = store.ensure_session(
+        key, umo=key, platform_id="tg", group_id="", is_group=False, platform_type="telegram"
+    )
+    store.save()
+    before = path.read_bytes()
+    store.mutate(lambda: setattr(session, "broadcast_enabled", False))
+    assert (tmp_path / "data.json.bak").read_bytes() == before
+    store.load()
+    assert store.get_session(key).platform_type == "telegram"
+    assert not store.get_session(key).broadcast_enabled
+    with pytest.raises(ValueError):
+        store.ensure_session(
+            key, umo=key, platform_id="tg", group_id="", is_group=False, platform_type="discord"
+        )
+
+
+def test_misdirected_reminder_address_blocks_load_and_write(tmp_path):
+    raw, key = _legacy_data()
+    raw["sessions"][key]["umo"] = "qq:GroupMessage:2"
+    path = tmp_path / "data.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    store = JsonStore(path)
+    with pytest.raises(StoreError):
+        store.load()
+    with pytest.raises(StoreError):
+        store.save()

@@ -33,3 +33,24 @@ def test_private_session_falls_back_to_umo():
     event = _Event(group="", umo="bot-qq:FriendMessage:10001")
     event.message_obj.group_id = ""
     assert session_key(event) == "bot-qq:FriendMessage:10001"
+
+
+def test_topic_is_shared_by_members_but_not_by_other_topics_or_bots():
+    def topic(bot, thread, uid):
+        gid = f"-100456#{thread}"
+        event = _Event(platform=bot, group=gid, umo=f"{bot}:GroupMessage:{uid}_{gid}")
+        event.get_platform_name = lambda: "telegram"
+        return session_key(event)
+
+    key = topic("tg", 7, 11)
+    assert key == "tg:GroupMessage:-100456#7"
+    assert key == topic("tg", 7, 22)
+    assert key != topic("tg", 8, 11)
+    assert key != topic("tg2", 7, 11)
+
+
+def test_missing_or_conflicting_instance_cannot_fall_back_to_shared_key():
+    assert not session_key(_Event(platform=""))
+    assert not session_key(_Event(group="", umo="other:FriendMessage:1"))
+    assert not session_key(_Event(group="", umo="bot-qq:GroupMessage:1"))
+    assert not session_key(_Event(group="123", umo="bot-qq:FriendMessage:1"))

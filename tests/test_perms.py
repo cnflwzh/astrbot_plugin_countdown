@@ -79,3 +79,13 @@ def test_private_sender_role_does_not_grant_group_admin():
     event = _Event("4", role="owner")
     event.get_group_id = lambda: ""
     assert not can_manage(event, context=None, mode="group_admin", plugin_admin_ids=[])
+
+
+def test_non_onebot_admin_requires_scoped_id_or_framework_role():
+    event = _Event("42", role="owner")
+    event.get_platform_id = lambda: "tg-main"
+    event.get_platform_name = lambda: "telegram"
+    assert not can_manage(event, context=None, mode="group_admin", plugin_admin_ids=[])
+    for ids in (["42"], ["tg-other:42"]):
+        assert not can_manage(event, context=None, mode="plugin_admin", plugin_admin_ids=ids)
+    assert can_manage(event, context=None, mode="plugin_admin", plugin_admin_ids=["tg-main:42"])

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -36,7 +36,7 @@ class Task:
     revision: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return vars(self).copy()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Task:
@@ -89,9 +89,11 @@ class SessionState:
     last_broadcast_date: str | None = None
     next_seq: int = 1
     tasks: list[Task] = field(default_factory=list)
+    # All records predating multi-platform support came from OneBot.
+    platform_type: str = "aiocqhttp"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**vars(self), "tasks": [task.to_dict() for task in self.tasks]}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionState:
@@ -108,6 +110,7 @@ class SessionState:
             key=str,
             umo=str,
             platform_id=str,
+            platform_type=str,
             group_id=str,
             is_group=bool,
             broadcast_enabled=bool,
@@ -115,6 +118,16 @@ class SessionState:
         )
         if not session.key or not session.umo or not session.platform_id or session.next_seq < 1:
             raise ValueError("invalid session identity or sequence")
+        kind = "GroupMessage" if session.is_group else "FriendMessage"
+        prefix = f"{session.platform_id}:{kind}:"
+        if (
+            session.key != session.umo
+            or ":" in session.platform_id
+            or not session.key.startswith(prefix)
+            or not session.key[len(prefix) :].strip()
+            or session.group_id != (session.key[len(prefix) :] if session.is_group else "")
+        ):
+            raise ValueError("inconsistent session delivery address")
         if session.broadcast_time is not None:
             from .parse import parse_clock
 

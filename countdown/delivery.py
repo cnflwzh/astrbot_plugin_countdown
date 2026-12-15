@@ -22,7 +22,7 @@ async def send_reminders(
     send: Callable[[Task], Awaitable[bool | None]],
 ) -> None:
     for task in list(session.tasks):
-        if not any(current is task for current in session.tasks) or not is_pending(task):
+        if not is_pending(task) or not any(current is task for current in session.tasks):
             continue
         snapshot = replace(task)
         try:

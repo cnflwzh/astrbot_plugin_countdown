@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
+import re
 import sys
 from dataclasses import replace
 from datetime import datetime
@@ -44,7 +46,7 @@ except ImportError:
         return now >= task.target_datetime()
 
 
-from countdown.models import Task
+from countdown.models import SessionState, Task
 from countdown.operations import create_task, edit_task
 from countdown.parse import (
     ParsedDate,
@@ -75,12 +77,11 @@ from countdown.session import (
     platform_name,
     sender_id,
     session_key,
-    session_umo,
 )
 from countdown.store import JsonStore
 from countdown.ticker import DailyTicker
 
-HELP_TEXT = """【倒计时】每个群的任务互相隔离
+HELP_TEXT = """【倒计时】各会话独立 · 也可用 /cd
 
 添加
   /倒计时 添加 <名称> <日期> [模板]
@@ -91,7 +92,8 @@ HELP_TEXT = """【倒计时】每个群的任务互相隔离
 
 管理
   /倒计时 列表
-  /倒计时 查询
+  /倒计时 查询 [文字]
+  /倒计时 开关 <序号或名称>
   /倒计时 删除 <序号或名称>
   /倒计时 改 <序号或名称> 名称|日期|模板|开关 <值>
   /倒计时 时间 [HH:MM]
@@ -124,7 +126,7 @@ def _data_dir() -> Path:
     "astrbot_plugin_countdown",
     "cnflwzh",
     "事件倒计时与正计时记录，支持图片卡片、每日汇总、到点提醒和自然语言管理",
-    "1.4.5",
+    "1.5.0",
 )
 class CountdownPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
@@ -134,6 +136,8 @@ class CountdownPlugin(Star):
         self.store.load()
         self._ticker = DailyTicker(self._on_tick)
         self._broadcast_lock = asyncio.Lock()
+        self._card_lock = asyncio.Lock()
+        self._last_card = {}
         try:
             self._render_parameters = set(inspect.signature(build_render_items).parameters)
         except (TypeError, ValueError):
@@ -165,7 +169,6 @@ class CountdownPlugin(Star):
 
     async def terminate(self):
         await self._ticker.stop()
-        self.store.save()
         logger.info("astrbot_plugin_countdown terminated")
 
     def _cfg(self, key: str, default=None):
@@ -197,21 +200,36 @@ class CountdownPlugin(Star):
             "item_prefix": str(self._cfg("item_prefix", "- ") or ""),
         }
 
-    def _require_session(self, event: AstrMessageEvent):
-        if platform_name(event) != "aiocqhttp":
-            raise ParseError("当前版本仅支持 aiocqhttp（OneBot v11）。")
+    def _require_session(self, event: AstrMessageEvent, *, create: bool = False) -> SessionState:
+        """Resolve the current address. Read-only requests never register empty sessions."""
+        adapter = platform_name(event)
+        if adapter not in {"aiocqhttp", "telegram", "qq_official", "discord", "lark"}:
+            raise ParseError("当前消息平台暂不支持倒计时。")
         if not is_group_message(event) and not bool(self._cfg("allow_private", True)):
             raise ParseError("当前未开启私聊使用。可在插件配置中打开「允许私聊使用」。")
         key = session_key(event)
         if not key:
             raise ParseError("无法识别当前会话，未读取或修改任务。")
-        return self.store.ensure_session(
-            key,
-            umo=session_umo(event),
+        existing = self.store.get_session(key)
+        if existing is not None:
+            if existing.platform_type != adapter:
+                raise ParseError("平台实例 ID 已被其他渠道使用，请为机器人设置独立 ID。")
+            return existing
+        identity = dict(
+            umo=key,
             platform_id=platform_id(event),
             group_id=group_id(event),
             is_group=is_group_message(event),
+            platform_type=adapter,
         )
+        if create:
+            return self.store.ensure_session(key, **identity)
+        return SessionState(key=key, **identity)
+
+    def _push_enabled(self, session: SessionState) -> bool:
+        if not session.is_group and not self._cfg("allow_private", True):
+            return False
+        return session.platform_type != "qq_official" or bool(self._cfg("qq_official_push", False))
 
     def _assert_manage(self, event: AstrMessageEvent) -> None:
         if can_manage(
@@ -250,18 +268,15 @@ class CountdownPlugin(Star):
     def _llm_tools_on(self) -> bool:
         return bool(self._cfg("enable_llm_tools", True))
 
-    async def _send_user(self, event: AstrMessageEvent, result) -> None:
-        sender = getattr(event, "send", None)
-        if callable(sender):
-            await sender(result)
-
     def _format_list(self, session, now: datetime) -> str:
         if not session.tasks:
-            return "本群还没有倒计时或正计时任务。"
+            return "还没有任务。示例：/cd add 跨年 12月31日 23:59"
         default_time = str(self._cfg("broadcast_time", "09:00") or "09:00")
         status = "已开启" if session.broadcast_enabled else "已关闭"
+        if not self._push_enabled(session):
+            status = "QQ 官方主动推送未开启"
         lines = [
-            f"本群共 {len(session.tasks)} 个任务，每日 {clock_label(session, default_time)} 播报（{status}）",
+            f"本会话共 {len(session.tasks)} 个任务，每日 {clock_label(session, default_time)} 播报（{status}）",
             "",
         ]
         for index, task in enumerate(session.tasks, start=1):
@@ -269,8 +284,12 @@ class CountdownPlugin(Star):
             kind = "倒计时" if task.mode == "countdown" else "正计时"
             paused = "（已停用）" if not task.enabled else ""
             if task.mode == "countdown":
-                remain = str(task_context(task, now).get("remain") or "").strip()
-                extra = f"还有 {remain}" if remain else f"还有 {max(0, days)} 天"
+                if days < 0:
+                    extra = "已过期"
+                elif is_due(task, now):
+                    extra = "已到时间" if task.has_time else "就在今天"
+                else:
+                    extra = f"还有 {task_context(task, now)['remain']}"
             else:
                 extra = f"已过 {max(0, days)} 天"
             when = task.target_date().isoformat()
@@ -279,7 +298,7 @@ class CountdownPlugin(Star):
             lines.append(f"{index}. [{kind}] {task.name} → {when} {extra}{paused}")
         return "\n".join(lines)
 
-    def _render_card(self, key: str, now: datetime, items) -> Path | None:
+    async def _render_card(self, key: str, now: datetime, items) -> Path | None:
         if not bool(self._cfg("send_image", True)):
             return None
         try:
@@ -287,12 +306,21 @@ class CountdownPlugin(Star):
 
             ctx = header_context(now)
             path = card_path(_data_dir() / "cards", key)
-            return render_card(
-                path,
-                header=str(ctx.get("today") or ""),
-                weekday=str(ctx.get("weekday") or ""),
-                items=items,
-            )
+            async with self._card_lock:
+                signature = (now.date(), items)
+                if self._last_card.get(key) == signature and path.is_file():
+                    return path
+                rendered = await asyncio.to_thread(
+                    render_card,
+                    path,
+                    header=str(ctx.get("today") or ""),
+                    weekday=str(ctx.get("weekday") or ""),
+                    items=items,
+                )
+                if len(self._last_card) >= 16:
+                    self._last_card.pop(next(iter(self._last_card)))
+                self._last_card[key] = signature
+                return rendered
         except Exception:
             logger.exception("failed to render countdown card")
             return None
@@ -315,11 +343,12 @@ class CountdownPlugin(Star):
         return chain
 
     @filter.command("倒计时", alias={"cd", "countdown"})
-    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     async def countdown_cmd(self, event: AstrMessageEvent, message: str = ""):
-        """按群隔离的倒计时 / 正计时。发送 /倒计时 帮助 查看用法。"""
+        """按会话隔离的倒计时 / 正计时。发送 /倒计时 帮助 查看用法。"""
         try:
             raw = (event.message_str or "").strip()
+            if platform_name(event) == "telegram":
+                raw = re.sub(r"^(/?(?:cd|countdown))@\w+(?=\s|$)", r"\1", raw, flags=re.I)
             extra = (message or "").strip()
             if extra and extra not in raw:
                 raw = f"{raw} {extra}".strip()
@@ -357,7 +386,7 @@ class CountdownPlugin(Star):
         mode: str = "countdown",
         template: str = "",
     ):
-        """在当前群添加一条倒计时或正计时任务。
+        """在当前会话添加一条倒计时或正计时任务。
 
         Args:
             name(string): 任务名称，例如 《明日方舟：终末地》前瞻
@@ -378,24 +407,25 @@ class CountdownPlugin(Star):
             kind = (mode or "countdown").strip().lower()
             if kind in {"countup", "up", "正计时"}:
                 kind = "countup"
-            else:
+            elif kind in {"countdown", "倒计时"}:
                 kind = "countdown"
+            else:
+                return "模式应为 countdown 或 countup。"
             now = self._now()
             fields = parse_add_fields(
                 name, date, template, now.date(), future_md=kind == "countdown"
             )
             text = self._create_task_text(event, *fields, mode=kind, now=now)
-            await self._send_user(event, self._reply(event, text))
             return text
         except ParseError as exc:
             return str(exc)
         except Exception:
             logger.exception("countdown_add tool failed")
-            return "添加失败，请检查名称和日期。"
+            return "添加结果未确认，请先查看列表，避免重复添加。"
 
     @filter.llm_tool(name="countdown_list")
     async def countdown_list(self, event: AstrMessageEvent):
-        """列出当前群的全部倒计时和正计时，含序号、日期和剩余时间。"""
+        """列出当前会话的全部倒计时和正计时，含序号、日期和剩余时间。"""
         if not self._llm_tools_on():
             return "倒计时工具已关闭。请在插件配置打开 enable_llm_tools。"
         try:
@@ -407,15 +437,13 @@ class CountdownPlugin(Star):
                 plugin_admin_ids=self._cfg("plugin_admin_ids", []) or [],
             ):
                 return "没有权限查看倒计时。"
-            text = self._format_list(self._require_session(event), self._now())
-            await self._send_user(event, self._reply(event, text))
-            return text
+            return self._format_list(self._require_session(event), self._now())
         except ParseError as exc:
             return str(exc)
 
     @filter.llm_tool(name="countdown_query")
     async def countdown_query(self, event: AstrMessageEvent):
-        """向当前群发送倒计时卡片，并返回文字摘要。"""
+        """向当前会话发送倒计时卡片，并返回文字摘要。"""
         if not self._llm_tools_on():
             return "倒计时工具已关闭。请在插件配置打开 enable_llm_tools。"
         try:
@@ -431,20 +459,22 @@ class CountdownPlugin(Star):
             now = self._now()
             tasks = tasks_for_broadcast(session, now)
             if not tasks:
-                return "本群当前没有可播报的任务。"
+                return "暂无可播报的任务。用 /cd list 查看全部任务和停用状态。"
             _header, text, items = self._payload(tasks, now, source_tasks=session.tasks)
-            image = self._render_card(session.key, now, items)
+            image = await self._render_card(session.key, now, items)
             if image is not None:
-                await self._send_user(event, event.image_result(str(image)))
-            else:
-                await self._send_user(event, self._reply(event, text))
-            return text
+                try:
+                    if await event.send(event.image_result(str(image))) is not False:
+                        return f"已提交卡片，以下摘要仅供参考：\n{text}"
+                except Exception:
+                    logger.exception("countdown card delivery failed")
+            return f"请用文字回复：\n{text}"
         except ParseError as exc:
             return str(exc)
 
     @filter.llm_tool(name="countdown_delete")
     async def countdown_delete(self, event: AstrMessageEvent, target: str):
-        """删除当前群的一条倒计时或正计时。
+        """删除当前会话的一条倒计时或正计时。
 
         Args:
             target(string): 列表序号或任务名称，例如 1 或 《Dota3》
@@ -466,14 +496,13 @@ class CountdownPlugin(Star):
             name = task.name
             self.store.remove_task(session, task)
             text = f"已删除任务「{name}」。"
-            await self._send_user(event, self._reply(event, text))
             return text
         except ParseError as exc:
             return str(exc)
 
     @filter.llm_tool(name="countdown_edit")
     async def countdown_edit(self, event: AstrMessageEvent, target: str, field: str, value: str):
-        """修改当前群已有任务的名称、日期、模板或开关。
+        """修改当前会话已有任务的名称、日期、模板或开关。
 
         Args:
             target(string): 列表序号或任务名称
@@ -491,7 +520,6 @@ class CountdownPlugin(Star):
             ):
                 return "没有权限修改任务。"
             text = self._edit_task_text(event, [target, field, value])
-            await self._send_user(event, self._reply(event, text))
             return text
         except ParseError as exc:
             return str(exc)
@@ -528,7 +556,7 @@ class CountdownPlugin(Star):
         mode: str,
         now: datetime,
     ) -> str:
-        session = self._require_session(event)
+        session = self._require_session(event, create=True)
         task = create_task(
             self.store,
             session,
@@ -543,7 +571,9 @@ class CountdownPlugin(Star):
         preview = self._render([task], now)
         kind = "倒计时" if mode == "countdown" else "正计时"
         extra = ""
-        if mode == "countdown" and parsed_date.has_time:
+        if not self._push_enabled(session):
+            extra = "\nQQ 官方主动推送未开启，请用 /cd query 手动查看。"
+        elif mode == "countdown" and parsed_date.has_time:
             minutes = int(self._cfg("pre_remind_minutes", 10))
             if minutes > 0:
                 extra = (
@@ -552,7 +582,7 @@ class CountdownPlugin(Star):
                 )
             else:
                 extra = f"\n将在 {parsed_date.value.strftime('%H:%M')} 到点提醒一次。"
-        return f"已添加{kind}任务：\n{preview}{extra}"
+        return f"已添加{kind}任务（序号 {len(session.tasks)}）：\n{preview}{extra}"
 
     async def _cmd_list(self, event: AstrMessageEvent, _tokens: list[str]):
         self._assert_query(event)
@@ -581,16 +611,18 @@ class CountdownPlugin(Star):
         task = edit_task(self.store, session, target=target, field=field, value=value, now=now)
         return f"已更新任务「{task.name}」。\n{self._render([task], now)}"
 
-    async def _cmd_query(self, event: AstrMessageEvent, _tokens: list[str]):
+    async def _cmd_query(self, event: AstrMessageEvent, tokens: list[str]):
+        if tokens and (len(tokens) != 1 or tokens[0].lower() not in {"文字", "文本", "text"}):
+            raise ParseError("用法：/倒计时 查询 或 /cd query text")
         self._assert_query(event)
         session = self._require_session(event)
         now = self._now()
         tasks = tasks_for_broadcast(session, now)
         if not tasks:
-            yield self._reply(event, "本群当前没有可播报的任务。")
+            yield self._reply(event, "暂无可播报的任务。用 /cd list 查看全部任务和停用状态。")
             return
         _header, text, items = self._payload(tasks, now, source_tasks=session.tasks)
-        image = self._render_card(session.key, now, items)
+        image = None if tokens else await self._render_card(session.key, now, items)
         if image is not None:
             yield event.image_result(str(image))
             return
@@ -601,13 +633,19 @@ class CountdownPlugin(Star):
             self._assert_manage(event)
         else:
             self._assert_query(event)
-        session = self._require_session(event)
+        if len(tokens) > 1:
+            raise ParseError("用法：/cd time 21:30 或 /cd time 默认")
+        session = self._require_session(event, create=bool(tokens))
         default_time = str(self._cfg("broadcast_time", "09:00") or "09:00")
         if not tokens:
-            source = "本群自定义" if session.broadcast_time else "插件默认"
+            source = "本会话自定义" if session.broadcast_time else "插件默认"
+            if not session.broadcast_enabled:
+                source += "，每日播报已关闭"
+            if not self._push_enabled(session):
+                source += "，QQ 官方主动推送未开启"
             yield self._reply(
                 event,
-                f"本群每日播报时间：{clock_label(session, default_time)}（{source}）\n"
+                f"本会话每日播报时间：{clock_label(session, default_time)}（{source}）\n"
                 "管理员可用 /倒计时 时间 21:30 修改，或发送 /倒计时 时间 默认 恢复。",
             )
             return
@@ -627,7 +665,7 @@ class CountdownPlugin(Star):
             session.broadcast_time = clock
 
         self.store.mutate(apply)
-        yield self._reply(event, f"已将本群每日播报时间设为 {clock}。")
+        yield self._reply(event, f"已将本会话每日播报时间设为 {clock}。")
 
     async def _cmd_toggle(self, event: AstrMessageEvent, tokens: list[str]):
         self._assert_manage(event)
@@ -648,23 +686,26 @@ class CountdownPlugin(Star):
 
     async def _cmd_enable(self, event: AstrMessageEvent, _tokens: list[str]):
         self._assert_manage(event)
-        session = self._require_session(event)
+        session = self._require_session(event, create=True)
 
         def apply():
             session.broadcast_enabled = True
 
         self.store.mutate(apply)
-        yield self._reply(event, "已开启本群每日播报。")
+        if not self._push_enabled(session):
+            yield self._reply(event, "已保存每日播报设置。QQ 官方主动推送未开启，暂不会自动发送。")
+            return
+        yield self._reply(event, "已开启本会话每日播报。")
 
     async def _cmd_disable(self, event: AstrMessageEvent, _tokens: list[str]):
         self._assert_manage(event)
-        session = self._require_session(event)
+        session = self._require_session(event, create=True)
 
         def apply():
             session.broadcast_enabled = False
 
         self.store.mutate(apply)
-        yield self._reply(event, "已关闭本群每日播报。任务仍保留，可用 /倒计时 查询 手动查看。")
+        yield self._reply(event, "已关闭本会话每日播报。任务仍保留，可用 /倒计时 查询 手动查看。")
 
     async def _on_tick(self, _wall: datetime) -> None:
         try:
@@ -673,14 +714,17 @@ class CountdownPlugin(Star):
             catch_up = int(self._cfg("catch_up_minutes", 10) or 0)
             cleanup = bool(self._cfg("cleanup_after_zero", True))
             async with self._broadcast_lock:
-                for session in self.store.iter_sessions():
+                sessions = [
+                    s for s in self.store.iter_sessions() if s.tasks and self._push_enabled(s)
+                ]
+                for session in sessions:
                     try:
                         await self._send_pre_reminds(session, now)
                         await self._send_due_reminds(session, now)
                     except Exception:
                         logger.exception("countdown reminders failed for %s", session.key)
-                self._cleanup_overdue(now, cleanup)
-                for session in self.store.iter_sessions():
+                self._cleanup_overdue(sessions, now, cleanup)
+                for session in sessions:
                     try:
                         if should_broadcast(
                             session,
@@ -694,9 +738,9 @@ class CountdownPlugin(Star):
         except Exception:
             logger.exception("countdown tick failed")
 
-    def _cleanup_overdue(self, now: datetime, cleanup: bool) -> None:
+    def _cleanup_overdue(self, sessions: list[SessionState], now: datetime, cleanup: bool) -> None:
         pending = []
-        for session in self.store.iter_sessions():
+        for session in sessions:
             overdue = expired_countdowns(
                 session, now, cleanup_after_zero=cleanup, include_zero=False
             )
@@ -712,8 +756,13 @@ class CountdownPlugin(Star):
         if pending:
             self.store.mutate(apply)
 
-    async def _send_scheduled(self, umo: str, chain: MessageChain):
-        return await asyncio.wait_for(self.context.send_message(umo, chain), timeout=30)
+    async def _send_scheduled(self, session: SessionState, chain: MessageChain):
+        # A recycled instance ID must never forward reminders to a different adapter.
+        instances = self.context.platform_manager.platform_insts
+        matches = [inst for inst in instances if inst.meta().id == session.platform_id]
+        if len(matches) != 1 or matches[0].meta().name != session.platform_type:
+            return False
+        return await asyncio.wait_for(self.context.send_message(session.umo, chain), timeout=30)
 
     async def _send_pre_reminds(self, session, now: datetime) -> None:
         minutes = int(self._cfg("pre_remind_minutes", 10))
@@ -721,9 +770,9 @@ class CountdownPlugin(Star):
 
         async def send(task):
             ctx = task_context(task, now)
-            ctx["minutes"] = minutes
+            ctx["minutes"] = max(1, math.ceil((task.target_datetime() - now).total_seconds() / 60))
             text = render_template(template, ctx)
-            return await self._send_scheduled(session.umo, self._build_chain(text))
+            return await self._send_scheduled(session, self._build_chain(text))
 
         await send_reminders(
             self.store,
@@ -739,7 +788,7 @@ class CountdownPlugin(Star):
         async def send(task):
             ctx = task_context(task, now)
             text = render_template(template, ctx)
-            return await self._send_scheduled(session.umo, self._build_chain(text))
+            return await self._send_scheduled(session, self._build_chain(text))
 
         await send_reminders(
             self.store,
@@ -754,15 +803,24 @@ class CountdownPlugin(Star):
         if not tasks:
             return
         _header, text, items = self._payload(tasks, now, source_tasks=session.tasks)
-        image = self._render_card(session.key, now, items)
+        clock = session.broadcast_time
+        image = await self._render_card(session.key, now, items)
+        # Rendering yields control. Do not publish a card invalidated by an edit.
+        if (
+            not session.broadcast_enabled
+            or clock != session.broadcast_time
+            or tasks != tasks_for_broadcast(session, now)
+        ):
+            return
         at_all = (
             session.is_group
+            and session.platform_type == "aiocqhttp"
             and bool(self._cfg("at_all_on_zero", False))
             and any(is_due(task, now) for task in tasks)
         )
         try:
             result = await self._send_scheduled(
-                session.umo, self._build_chain(text, at_all=at_all, image=image)
+                session, self._build_chain(text, at_all=at_all, image=image)
             )
         except Exception:
             logger.exception("failed to broadcast countdown to %s", session.umo)

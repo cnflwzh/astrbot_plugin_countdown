@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -16,14 +17,13 @@ TEXT_X = PADDING + ROW_PADDING
 TEXT_WIDTH = DIVIDER_X - TEXT_X - ROW_PADDING
 MAX_CARD_PIXELS = 12_000_000
 
-PAPER = "#F3F2ED"
+PAPER = "#EFF3FA"
 SURFACE = "#FFFFFF"
-INK = "#243D34"
-MUTED = "#7D877F"
-LINE = "#E8EBE5"
-GREEN = "#275C49"
-AMBER = "#B66C32"
-TEAL = "#3B7773"
+INK = "#172B49"
+MUTED = "#536581"
+BLUE = "#3156BC"
+AMBER = "#B04B18"
+TEAL = "#08766B"
 _REMAIN_PARTS = re.compile(r"(\d+)(天|小时|分钟)")
 
 
@@ -112,7 +112,7 @@ class _Canvas:
         self.draw = ImageDraw.Draw(image)
         self.scale = scale
 
-    def rounded(self, box, *, radius: int, fill: str, outline: str | None = None):
+    def rounded(self, box, *, radius: int, fill: str | None, outline: str | None = None):
         self.draw.rounded_rectangle(
             tuple(round(value * self.scale) for value in box),
             radius=radius * self.scale,
@@ -189,7 +189,7 @@ def _status(item: RenderedItem) -> tuple[str, str, str]:
     elif item.is_today:
         label, color, background = "今天", AMBER, "#FCEDDC"
     else:
-        label, color, background = "倒计时", GREEN, "#EFF3EE"
+        label, color, background = "倒计时", BLUE, "#E7EDFF"
     if item.has_time and item.target_time:
         label += f"  ·  {item.target_time}"
     return label, color, background
@@ -243,11 +243,18 @@ def _draw_remaining(canvas: _Canvas, row: _Row, top: int, color: str) -> None:
         canvas.text(center, y + value_height + 13, secondary, secondary_size, color, centered=True)
 
 
-def _draw_row(canvas: _Canvas, row: _Row, top: int, *, last: bool) -> None:
+def _draw_row(canvas: _Canvas, row: _Row, top: int) -> None:
     item = row.item
     label, color, background = _status(item)
+    bottom = top + row.height
+    canvas.rounded((PADDING, top + 4, WIDTH - PADDING, bottom + 4), radius=24, fill="#DCE4F1")
+    canvas.rounded((PADDING, top, WIDTH - PADDING, bottom), radius=24, fill=SURFACE)
+    canvas.rounded(
+        (DIVIDER_X + 4, top + 12, WIDTH - PADDING - 12, bottom - 12), radius=17, fill=background
+    )
+    canvas.rounded((PADDING + 1, top + 31, PADDING + 7, bottom - 31), radius=3, fill=color)
     index = f"{item.index:02d}" if item.index > 0 else "—"
-    canvas.text(TEXT_X, top + 27, index, 17, "#9BA59D", number=True)
+    canvas.text(TEXT_X, top + 27, index, 17, "#566B89", number=True)
     label_x = TEXT_X + 40
     label_width, _ = canvas.measure(label, 14)
     canvas.rounded(
@@ -256,6 +263,8 @@ def _draw_row(canvas: _Canvas, row: _Row, top: int, *, last: bool) -> None:
         fill=background,
     )
     canvas.text(label_x + 11, top + 28, label, 14, color)
+    if item.target_date:
+        canvas.text(label_x + label_width + 40, top + 28, item.target_date, 17, MUTED, number=True)
     y = top + 64
     for line in row.name_lines:
         canvas.text(TEXT_X, y, line, 30, INK, bold=True)
@@ -264,12 +273,7 @@ def _draw_row(canvas: _Canvas, row: _Row, top: int, *, last: bool) -> None:
     for line in row.body_lines:
         canvas.text(TEXT_X, y, line, 20, MUTED)
         y += 28
-    canvas.line([(DIVIDER_X, top + 34), (DIVIDER_X, top + row.height - 34)], LINE)
     _draw_remaining(canvas, row, top, color)
-    if not last:
-        canvas.line(
-            [(TEXT_X, top + row.height), (WIDTH - PADDING - ROW_PADDING, top + row.height)], LINE
-        )
 
 
 def render_card(path: Path, *, header: str, weekday: str, items: list[RenderedItem]) -> Path:
@@ -291,7 +295,7 @@ def render_card(path: Path, *, header: str, weekday: str, items: list[RenderedIt
         names = _wrap(_load_font(30, bold=True), item.name, TEXT_WIDTH)
         body = _wrap(_load_font(20), item.text, TEXT_WIDTH) if item.text else []
         height = max(180, 64 + len(names) * 40 + (8 + len(body) * 28 if body else 0) + 30)
-        content_height += height
+        content_height += height + (16 if rows else 0)
         if WIDTH * (panel_y + content_height + 82) > MAX_CARD_PIXELS:
             raise ValueError("card is too large; use the text fallback")
         rows.append(_Row(item, names, body, height))
@@ -305,34 +309,51 @@ def render_card(path: Path, *, header: str, weekday: str, items: list[RenderedIt
     image = Image.new("RGB", (WIDTH * scale, total_height * scale), PAPER)
     canvas = _Canvas(image, scale)
 
-    canvas.rounded((PADDING, 47, PADDING + 24, 52), radius=2, fill=GREEN)
-    canvas.text(PADDING + 36, 43, "C O U N T D O W N   /   每日一览", 14, GREEN)
+    # The top panel overlaps the first event. Keep ornamentation behind the weekday.
+    canvas.rounded((-40, -40, WIDTH + 40, panel_y + 34), radius=32, fill="#142C55")
+    for radius in (93, 128, 165, 207):
+        x, cy = WIDTH - 90, 29
+        canvas.rounded(
+            (x - radius, cy - radius, x + radius, cy + radius),
+            radius=radius,
+            fill=None,
+            outline="#305180",
+        )
+    for x, cy, radius, color in [
+        (745, 26, 5, "#A7C2FF"),
+        (867, 157, 7, "#FFBB74"),
+        (964, 62, 4, "#8EE1D2"),
+    ]:
+        canvas.rounded(
+            (x - radius, cy - radius, x + radius, cy + radius), radius=radius, fill=color
+        )
+    canvas.rounded((PADDING, 41, PADDING + 30, 70), radius=7, fill="#9EE8DA")
+    canvas.line([(PADDING + 7, 51), (PADDING + 23, 51)], "#142C55", 3)
+    canvas.line([(PADDING + 7, 59), (PADDING + 15, 59)], "#142C55", 3)
+    canvas.text(PADDING + 46, 46, "倒数日    /    C O U N T D O W N", 18, "#BFD4F6", bold=True)
     y = 94
     for line in header_lines:
-        canvas.text(PADDING, y, line, 42, INK, bold=True)
+        canvas.text(PADDING, y, line, 42, SURFACE, bold=True)
         y += 54
     if weekday:
         week_x = WIDTH - PADDING - week_width
-        canvas.rounded((week_x, 96, WIDTH - PADDING, 134), radius=19, fill="#E6EBE3")
-        canvas.text(week_x + week_width / 2, 106, weekday, 18, GREEN, centered=True)
-    today_count = sum(item.mode == "countdown" and (item.is_today or item.is_due) for item in items)
-    summary = f"{len(items):02d} 项任务"
+        canvas.rounded((week_x, 96, WIDTH - PADDING, 134), radius=19, fill="#DCE9FF")
+        canvas.text(week_x + week_width / 2, 106, weekday, 18, INK, centered=True)
+    today_count = sum(item.mode == "countdown" and item.is_today for item in items)
+    countdowns = sum(item.mode == "countdown" for item in items)
+    summary = f"倒计时  {countdowns}     /     正计时  {len(items) - countdowns}"
     if today_count:
-        summary += f"   /   {today_count} 项就在今天"
-    canvas.text(PADDING, summary_y, summary, 17, MUTED)
+        summary += f"     /     今日到期  {today_count}"
+    canvas.text(PADDING, summary_y, summary, 19, "#C9DBF8")
 
-    panel_box = (PADDING, panel_y, WIDTH - PADDING, panel_y + panel_height)
-    canvas.rounded(
-        (PADDING, panel_y + 5, WIDTH - PADDING, panel_y + panel_height + 5),
-        radius=24,
-        fill="#E9EBE3",
-    )
-    canvas.rounded(panel_box, radius=24, fill=SURFACE, outline="#E6E9E1")
     y = panel_y
-    for index, row in enumerate(rows):
-        _draw_row(canvas, row, y, last=index == len(rows) - 1)
-        y += row.height
+    for row in rows:
+        _draw_row(canvas, row, y)
+        y += row.height + 16
     if not rows:
+        canvas.rounded(
+            (PADDING, panel_y, WIDTH - PADDING, panel_y + panel_height), radius=24, fill=SURFACE
+        )
         canvas.text(WIDTH / 2, panel_y + 56, "今天还没有日程", 28, INK, bold=True, centered=True)
         canvas.text(
             WIDTH / 2,
@@ -346,7 +367,7 @@ def render_card(path: Path, *, header: str, weekday: str, items: list[RenderedIt
     footer_y = panel_y + panel_height + 31
     canvas.rounded((PADDING, footer_y + 4, PADDING + 6, footer_y + 10), radius=3, fill="#8AA294")
     canvas.text(PADDING + 17, footer_y, "序号与 /倒计时 列表一致", 14, MUTED)
-    canvas.text(WIDTH - PADDING - 105, footer_y + 1, "每一天，都算数", 14, "#99A196")
+    canvas.text(WIDTH - PADDING - 168, footer_y, "纯文字  /cd query text", 15, MUTED)
 
     if scale > 1:
         reduced = image.resize((WIDTH, total_height), Image.Resampling.LANCZOS)
@@ -354,7 +375,13 @@ def render_card(path: Path, *, header: str, weekday: str, items: list[RenderedIt
         image = reduced
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        image.save(path, format="PNG")
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            image.save(staged, format="PNG", compress_level=3)
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
     finally:
         image.close()
     return path

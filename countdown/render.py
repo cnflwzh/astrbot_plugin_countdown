@@ -167,6 +167,7 @@ class RenderedItem:
     remain: str = ""
     is_due: bool = False
     index: int = 0
+    target_date: str = ""
 
 
 def resolve_item_template(
@@ -209,6 +210,7 @@ def build_render_items(
         key=lambda task: (
             0 if task.mode == "countdown" else 1,
             task_delta_days(task, now) if task.mode == "countdown" else -task_delta_days(task, now),
+            task.target_datetime(),
             task.name,
         ),
     )
@@ -240,6 +242,7 @@ def build_render_items(
                 target_time=task.target_datetime().strftime("%H:%M") if task.has_time else "",
                 remain=str(ctx.get("remain") or ""),
                 is_due=is_due(task, now),
+                target_date=str(ctx["target_iso"]),
                 index=index_map.get(task.id, 0),
             )
         )

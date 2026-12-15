@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 from collections.abc import Callable
@@ -60,7 +61,7 @@ class JsonStore:
             if self._load_error is not None:
                 raise self._load_error
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.data.to_dict(), ensure_ascii=False, indent=2)
+            payload = json.dumps(self.data.to_dict(), ensure_ascii=False, separators=(",", ":"))
             tmp: Path | None = None
             try:
                 with tempfile.NamedTemporaryFile(
@@ -75,6 +76,16 @@ class JsonStore:
                     handle.write(payload)
                     handle.flush()
                     os.fsync(handle.fileno())
+                # Keep one previous generation without moving the live file away.
+                if self.path.exists():
+                    backup = self.path.with_suffix(self.path.suffix + ".bak")
+                    with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as old:
+                        previous = Path(old.name)
+                    try:
+                        shutil.copyfile(self.path, previous)
+                        previous.replace(backup)
+                    finally:
+                        previous.unlink(missing_ok=True)
                 tmp.replace(self.path)
             finally:
                 if tmp is not None:
@@ -92,6 +103,7 @@ class JsonStore:
         platform_id: str,
         group_id: str,
         is_group: bool,
+        platform_type: str = "aiocqhttp",
     ) -> SessionState:
         with self._lock:
             if not key or not umo or not platform_id:
@@ -104,13 +116,17 @@ class JsonStore:
                     platform_id=platform_id,
                     group_id=group_id,
                     is_group=is_group,
+                    platform_type=platform_type,
                 )
                 self.data.sessions[key] = session
-            else:
-                session.umo = umo or session.umo
-                session.platform_id = platform_id or session.platform_id
-                session.group_id = group_id or session.group_id
-                session.is_group = is_group
+            elif (
+                session.umo,
+                session.platform_id,
+                session.group_id,
+                session.is_group,
+                session.platform_type,
+            ) != (umo, platform_id, group_id, is_group, platform_type):
+                raise ValueError("session identity mismatch")
             return session
 
     def iter_sessions(self) -> list[SessionState]:
