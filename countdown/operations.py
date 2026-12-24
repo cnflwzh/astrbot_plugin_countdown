@@ -99,5 +99,10 @@ def edit_task(
         updated.due_reminded = False
     else:
         raise ParseError("可修改字段：名称、日期、模板、开关。")
-    store.mutate(lambda: vars(task).update(vars(updated)))
+
+    def apply():
+        vars(task).update(vars(updated))
+        session.prune_qq_pending()
+
+    store.mutate(apply)
     return task

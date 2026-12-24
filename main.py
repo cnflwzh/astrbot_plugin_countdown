@@ -98,6 +98,7 @@ HELP_TEXT = """【倒计时】各会话独立 · 也可用 /cd
   /倒计时 改 <序号或名称> 名称|日期|模板|开关 <值>
   /倒计时 时间 [HH:MM]
   /倒计时 开启 / 关闭
+  /cd bind（QQ 官方旧会话由管理员确认绑定）
   /倒计时 帮助
 
 日期支持 2026-12-31、2026年12月31日、12月31日，也可写成 2026-12-31 18:00 或 2026年8月21日19:30。
@@ -138,6 +139,8 @@ class CountdownPlugin(Star):
         self._broadcast_lock = asyncio.Lock()
         self._card_lock = asyncio.Lock()
         self._last_card = {}
+        self._qq_retry_at = {}
+        self._qq_refusals = {}
         try:
             self._render_parameters = set(inspect.signature(build_render_items).parameters)
         except (TypeError, ValueError):
@@ -200,7 +203,16 @@ class CountdownPlugin(Star):
             "item_prefix": str(self._cfg("item_prefix", "- ") or ""),
         }
 
-    def _require_session(self, event: AstrMessageEvent, *, create: bool = False) -> SessionState:
+    def _adapter(self, session: SessionState):
+        instances = self.context.platform_manager.platform_insts
+        matches = [inst for inst in instances if inst.meta().id == session.platform_id]
+        if len(matches) == 1 and matches[0].meta().name == session.platform_type:
+            return matches[0]
+        return None
+
+    def _require_session(
+        self, event: AstrMessageEvent, *, create: bool = False, bind: bool = False
+    ) -> SessionState:
         """Resolve the current address. Read-only requests never register empty sessions."""
         adapter = platform_name(event)
         if adapter not in {"aiocqhttp", "telegram", "qq_official", "discord", "lark"}:
@@ -214,7 +226,6 @@ class CountdownPlugin(Star):
         if existing is not None:
             if existing.platform_type != adapter:
                 raise ParseError("平台实例 ID 已被其他渠道使用，请为机器人设置独立 ID。")
-            return existing
         identity = dict(
             umo=key,
             platform_id=platform_id(event),
@@ -222,9 +233,32 @@ class CountdownPlugin(Star):
             is_group=is_group_message(event),
             platform_type=adapter,
         )
-        if create:
-            return self.store.ensure_session(key, **identity)
-        return SessionState(key=key, **identity)
+        session = existing or SessionState(key=key, **identity)
+        if adapter == "qq_official":
+            from countdown.qq_delivery import inbound_route
+
+            app, scene = inbound_route(event, self._adapter(session), session)
+            if existing and not existing.qq_appid:
+                if not bind:
+                    raise ParseError(
+                        "旧 QQ 会话尚未绑定。管理员确认是原机器人及原群或频道后，请发送 /cd bind。"
+                    )
+
+                def apply():
+                    existing.qq_appid = app
+                    existing.qq_scene = scene
+
+                self.store.mutate(apply)
+                self._qq_retry_at.pop(key, None)
+            elif existing and (existing.qq_appid, existing.qq_scene) != (app, scene):
+                raise ParseError("QQ 账号或场景与原绑定不同，请使用独立的平台实例 ID。")
+            elif not existing:
+                session.qq_appid, session.qq_scene = app, scene
+        if create and not existing:
+            return self.store.ensure_session(
+                key, **identity, qq_appid=session.qq_appid, qq_scene=session.qq_scene
+            )
+        return session
 
     def _push_enabled(self, session: SessionState) -> bool:
         if not session.is_group and not self._cfg("allow_private", True):
@@ -279,6 +313,12 @@ class CountdownPlugin(Star):
             f"本会话共 {len(session.tasks)} 个任务，每日 {clock_label(session, default_time)} 播报（{status}）",
             "",
         ]
+        if session.qq_pending:
+            lines.append(
+                "QQ 回执待核实："
+                + "、".join(session.qq_pending)
+                + "。确认未收到后，管理员可用 /cd retry <标识>。"
+            )
         for index, task in enumerate(session.tasks, start=1):
             days = task_delta_days(task, now)
             kind = "倒计时" if task.mode == "countdown" else "正计时"
@@ -365,7 +405,11 @@ class CountdownPlugin(Star):
                 "enable": self._cmd_enable,
                 "disable": self._cmd_disable,
                 "help": self._cmd_help,
+                "bind": self._cmd_qq_control,
+                "retry": self._cmd_qq_control,
             }[parsed.sub]
+            if parsed.sub in {"bind", "retry"}:
+                parsed.tokens.insert(0, parsed.sub)
             async for result in handler(event, parsed.tokens):
                 yield result
         except ParseError as exc:
@@ -373,6 +417,36 @@ class CountdownPlugin(Star):
         except Exception:
             logger.exception("countdown command failed")
             yield self._reply(event, "处理指令时出错，请查看日志。")
+
+    async def _cmd_qq_control(self, event: AstrMessageEvent, tokens: list[str]):
+        self._assert_manage(event)
+        if platform_name(event) != "qq_official":
+            raise ParseError("仅 QQ 官方会话需要此操作。")
+        if self._cfg("manage_permission", "astrbot_admin").strip().lower() == "all":
+            from countdown.perms import is_astrbot_admin
+
+            if not is_astrbot_admin(event, self.context):
+                raise ParseError("全员管理模式下仅 AstrBot 管理员可绑定或解除重发保护。")
+        if tokens == ["bind"]:
+            session = self._require_session(event, bind=True)
+            if not self.store.get_session(session.key):
+                raise ParseError("暂无旧会话，新建任务时会自动绑定。")
+            yield self._reply(
+                event, f"已确认当前 QQ 会话绑定（{session.qq_scene}）。请用 /cd list 核对任务。"
+            )
+            return
+        if len(tokens) != 2 or tokens[0] != "retry":
+            raise ParseError("用法：/cd bind 或 /cd retry <待核实标识>")
+        session = self._require_session(event)
+        slot = tokens[1]
+        if self._broadcast_lock.locked() or slot not in session.qq_pending:
+            raise ParseError("正在处理播报或标识无效，请稍后用 /cd list 核对。")
+        self.store.mutate(
+            lambda: setattr(
+                session, "qq_pending", {k: v for k, v in session.qq_pending.items() if k != slot}
+            )
+        )
+        yield self._reply(event, "已解除该项重发保护，仅在仍符合提醒条件时重试。")
 
     async def _cmd_help(self, event: AstrMessageEvent, _tokens: list[str]):
         yield self._reply(event, HELP_TEXT)
@@ -707,6 +781,22 @@ class CountdownPlugin(Star):
         self.store.mutate(apply)
         yield self._reply(event, "已关闭本会话每日播报。任务仍保留，可用 /倒计时 查询 手动查看。")
 
+    def _qq_ready(self, session: SessionState) -> bool:
+        if session.platform_type != "qq_official":
+            return True
+        from countdown.qq_delivery import validate_route
+
+        now = asyncio.get_running_loop().time()
+        if self._qq_retry_at.get(session.key, 0) > now:
+            return False
+        try:
+            validate_route(self._adapter(session), session)
+        except Exception as exc:
+            self._qq_retry_at[session.key] = now + (30 if session.qq_appid else 3600)
+            logger.warning("QQ countdown paused for %s: %s", session.key, exc)
+            return False
+        return True
+
     async def _on_tick(self, _wall: datetime) -> None:
         try:
             now = self._now()
@@ -714,8 +804,12 @@ class CountdownPlugin(Star):
             catch_up = int(self._cfg("catch_up_minutes", 10) or 0)
             cleanup = bool(self._cfg("cleanup_after_zero", True))
             async with self._broadcast_lock:
+                cutoff = asyncio.get_running_loop().time() - 900
+                self._qq_refusals = {k: v for k, v in self._qq_refusals.items() if v[1] > cutoff}
                 sessions = [
-                    s for s in self.store.iter_sessions() if s.tasks and self._push_enabled(s)
+                    s
+                    for s in self.store.iter_sessions()
+                    if s.tasks and self._push_enabled(s) and self._qq_ready(s)
                 ]
                 for session in sessions:
                     try:
@@ -726,6 +820,8 @@ class CountdownPlugin(Star):
                 self._cleanup_overdue(sessions, now, cleanup)
                 for session in sessions:
                     try:
+                        if session.qq_pending.get("daily") == now.date().isoformat():
+                            continue
                         if should_broadcast(
                             session,
                             now,
@@ -744,6 +840,9 @@ class CountdownPlugin(Star):
             overdue = expired_countdowns(
                 session, now, cleanup_after_zero=cleanup, include_zero=False
             )
+            if session.platform_type == "qq_official":
+                # Never remove an unannounced date-only item on the following tick/day.
+                overdue = [task for task in overdue if task.has_time and task.due_reminded]
             if not overdue:
                 continue
             ids = {task.id for task in overdue}
@@ -752,17 +851,56 @@ class CountdownPlugin(Star):
         def apply():
             for session, ids in pending:
                 session.tasks = [task for task in session.tasks if task.id not in ids]
+                session.prune_qq_pending()
 
         if pending:
             self.store.mutate(apply)
 
-    async def _send_scheduled(self, session: SessionState, chain: MessageChain):
-        # A recycled instance ID must never forward reminders to a different adapter.
-        instances = self.context.platform_manager.platform_insts
-        matches = [inst for inst in instances if inst.meta().id == session.platform_id]
-        if len(matches) != 1 or matches[0].meta().name != session.platform_type:
+    async def _send_scheduled(
+        self, session: SessionState, chain: MessageChain, *, slot: str, occurrence: str
+    ):
+        """Confirm a scheduled send. An ambiguous QQ attempt stays fenced across restarts."""
+        adapter = self._adapter(session)
+        if adapter is None or not self._push_enabled(session):
             return False
-        return await asyncio.wait_for(self.context.send_message(session.umo, chain), timeout=30)
+        if session.platform_type != "qq_official":
+            return await asyncio.wait_for(self.context.send_message(session.umo, chain), timeout=30)
+
+        from countdown.qq_delivery import prepare_sender, send_confirmed
+
+        if session.qq_pending.get(slot) == occurrence:
+            return False
+        retry_key = (session.key, slot, occurrence)
+        clock = asyncio.get_running_loop().time
+        failures, retry_at = self._qq_refusals.get(retry_key, (0, 0))
+        if clock() < retry_at:
+            return False
+        from astrbot.core.platform.message_session import MessageSession
+
+        address = MessageSession.from_str(session.umo)
+        sender = prepare_sender(adapter, session)
+        # Persist before the network call. Only the same transaction that marks the
+        # reminder/broadcast successful may release a confirmed attempt.
+        self.store.mutate(
+            lambda: setattr(session, "qq_pending", {**session.qq_pending, slot: occurrence})
+        )
+        self._qq_refusals.pop(retry_key, None)
+        result = await send_confirmed(sender, address, chain)
+        if result is False:
+            delay = min(900, 30 * 2 ** min(failures, 5))
+            self._qq_refusals[retry_key] = (failures + 1, clock() + delay)
+            self.store.mutate(
+                lambda: setattr(
+                    session,
+                    "qq_pending",
+                    {k: v for k, v in session.qq_pending.items() if k != slot},
+                )
+            )
+        elif result is None:
+            logger.warning(
+                "QQ receipt unavailable for %s %s; automatic resend suspended", session.key, slot
+            )
+        return result is True
 
     async def _send_pre_reminds(self, session, now: datetime) -> None:
         minutes = int(self._cfg("pre_remind_minutes", 10))
@@ -772,13 +910,21 @@ class CountdownPlugin(Star):
             ctx = task_context(task, now)
             ctx["minutes"] = max(1, math.ceil((task.target_datetime() - now).total_seconds() / 60))
             text = render_template(template, ctx)
-            return await self._send_scheduled(session, self._build_chain(text))
+            return await self._send_scheduled(
+                session,
+                self._build_chain(text),
+                slot=f"pre_reminded-{task.id}",
+                occurrence=task.target,
+            )
 
         await send_reminders(
             self.store,
             session,
             flag="pre_reminded",
-            is_pending=lambda task: should_pre_remind(task, now, minutes=minutes),
+            is_pending=lambda task: (
+                should_pre_remind(task, now, minutes=minutes)
+                and session.qq_pending.get(f"pre_reminded-{task.id}") != task.target
+            ),
             send=send,
         )
 
@@ -788,13 +934,21 @@ class CountdownPlugin(Star):
         async def send(task):
             ctx = task_context(task, now)
             text = render_template(template, ctx)
-            return await self._send_scheduled(session, self._build_chain(text))
+            return await self._send_scheduled(
+                session,
+                self._build_chain(text),
+                slot=f"due_reminded-{task.id}",
+                occurrence=task.target,
+            )
 
         await send_reminders(
             self.store,
             session,
             flag="due_reminded",
-            is_pending=lambda task: should_due_remind(task, now),
+            is_pending=lambda task: (
+                should_due_remind(task, now)
+                and session.qq_pending.get(f"due_reminded-{task.id}") != task.target
+            ),
             send=send,
         )
 
@@ -820,7 +974,10 @@ class CountdownPlugin(Star):
         )
         try:
             result = await self._send_scheduled(
-                session, self._build_chain(text, at_all=at_all, image=image)
+                session,
+                self._build_chain(text, at_all=at_all, image=image),
+                slot="daily",
+                occurrence=now.date().isoformat(),
             )
         except Exception:
             logger.exception("failed to broadcast countdown to %s", session.umo)

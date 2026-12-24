@@ -91,9 +91,17 @@ class SessionState:
     tasks: list[Task] = field(default_factory=list)
     # All records predating multi-platform support came from OneBot.
     platform_type: str = "aiocqhttp"
+    qq_appid: str = ""
+    qq_scene: str = ""
+    # Copy on write so store rollback restores the previous delivery journal.
+    qq_pending: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {**vars(self), "tasks": [task.to_dict() for task in self.tasks]}
+        return {
+            **vars(self),
+            "qq_pending": self.qq_pending.copy(),
+            "tasks": [task.to_dict() for task in self.tasks],
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionState:
@@ -111,6 +119,9 @@ class SessionState:
             umo=str,
             platform_id=str,
             platform_type=str,
+            qq_appid=str,
+            qq_scene=str,
+            qq_pending=dict,
             group_id=str,
             is_group=bool,
             broadcast_enabled=bool,
@@ -128,6 +139,16 @@ class SessionState:
             or session.group_id != (session.key[len(prefix) :] if session.is_group else "")
         ):
             raise ValueError("inconsistent session delivery address")
+        if any(not isinstance(v, str) or not v for v in session.qq_pending.values()):
+            raise ValueError("invalid QQ delivery journal")
+        if session.qq_appid or session.qq_scene or session.qq_pending:
+            scenes = ("group", "channel") if session.is_group else ("friend",)
+            if (
+                session.platform_type != "qq_official"
+                or not session.qq_appid.strip()
+                or session.qq_scene not in scenes
+            ):
+                raise ValueError("invalid QQ account or scene")
         if session.broadcast_time is not None:
             from .parse import parse_clock
 
@@ -140,6 +161,18 @@ class SessionState:
             if task.id.isascii() and task.id.isdecimal():
                 session.next_seq = max(session.next_seq, int(task.id) + 1)
         return session
+
+    def prune_qq_pending(self) -> None:
+        """Discard obsolete reminder holds after task deletion or rescheduling."""
+        if self.qq_pending:
+            targets = {
+                f"{flag}-{task.id}": task.target
+                for task in self.tasks
+                for flag in ("pre_reminded", "due_reminded")
+            }
+            self.qq_pending = {
+                k: v for k, v in self.qq_pending.items() if k == "daily" or targets.get(k) == v
+            }
 
     def enabled_tasks(self) -> list[Task]:
         return [task for task in self.tasks if task.enabled]

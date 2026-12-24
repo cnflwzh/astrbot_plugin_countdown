@@ -35,9 +35,16 @@ async def send_reminders(
             continue
         if task != snapshot or not any(current is task for current in session.tasks):
             continue
+
         # Persist each successful delivery before awaiting another send. An edit
         # increments revision, so an old delivery cannot acknowledge a new task.
-        store.mutate(lambda: setattr(task, flag, True))
+        def acknowledge():
+            setattr(task, flag, True)
+            session.qq_pending = {
+                k: v for k, v in session.qq_pending.items() if k != f"{flag}-{task.id}"
+            }
+
+        store.mutate(acknowledge)
 
 
 def finish_broadcast(
@@ -52,6 +59,7 @@ def finish_broadcast(
 
     def apply():
         session.last_broadcast_date = now.date().isoformat()
+        session.qq_pending = {k: v for k, v in session.qq_pending.items() if k != "daily"}
         if cleanup:
             session.tasks = [
                 task
@@ -59,5 +67,6 @@ def finish_broadcast(
                 if task != sent_by_id.get(task.id)
                 or not due_for_cleanup(task, now, include_date_only_zero=True)
             ]
+            session.prune_qq_pending()
 
     store.mutate(apply)

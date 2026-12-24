@@ -104,6 +104,8 @@ class JsonStore:
         group_id: str,
         is_group: bool,
         platform_type: str = "aiocqhttp",
+        qq_appid: str = "",
+        qq_scene: str = "",
     ) -> SessionState:
         with self._lock:
             if not key or not umo or not platform_id:
@@ -117,6 +119,8 @@ class JsonStore:
                     group_id=group_id,
                     is_group=is_group,
                     platform_type=platform_type,
+                    qq_appid=qq_appid,
+                    qq_scene=qq_scene,
                 )
                 self.data.sessions[key] = session
             elif (
@@ -125,7 +129,9 @@ class JsonStore:
                 session.group_id,
                 session.is_group,
                 session.platform_type,
-            ) != (umo, platform_id, group_id, is_group, platform_type):
+                session.qq_appid,
+                session.qq_scene,
+            ) != (umo, platform_id, group_id, is_group, platform_type, qq_appid, qq_scene):
                 raise ValueError("session identity mismatch")
             return session
 
@@ -149,6 +155,7 @@ class JsonStore:
     def remove_task(self, session: SessionState, task: Task) -> None:
         def apply():
             session.tasks = [item for item in session.tasks if item.id != task.id]
+            session.prune_qq_pending()
 
         self.mutate(apply)
 

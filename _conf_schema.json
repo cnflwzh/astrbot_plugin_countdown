@@ -8,7 +8,7 @@
   "qq_official_push": {
     "description": "QQ 官方主动推送",
     "type": "bool",
-    "hint": "影响每日汇总、提前和到点提醒。确认机器人有主动发送能力后再开启。平台静默跳过发送时，插件可能仍会记录为已送达并清理任务。",
+    "hint": "影响每日汇总、提前和到点提醒。请先确认机器人具备主动发送能力，旧会话由管理员在原群执行 /cd bind。回执不明时用 /cd list 查看。",
     "default": false
   },
   "broadcast_time": {

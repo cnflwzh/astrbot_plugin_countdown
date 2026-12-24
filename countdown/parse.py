@@ -39,6 +39,8 @@ SUBCOMMANDS = {
     "off": "disable",
     "帮助": "help",
     "help": "help",
+    "bind": "bind",
+    "retry": "retry",
     "?": "help",
 }
 
